@@ -20,6 +20,7 @@ async function applyFilters(page, filters, searchRadius) {
     }
     if (!await applyPriceFilter(page)) return false;
     if (!await applyDealRatingFilter(page, filters.dealRatings)) return false;
+    if (!await applySortByBestDeals(page)) return false;
 
     console.log('✅ All filters applied successfully!');
     return true;
@@ -179,11 +180,30 @@ async function setSearchRadius(page, searchRadius) {
 // state from a fresh locator. Only invoked AFTER the normal path has thrown, so
 // the happy path is left exactly as it was.
 // ============================================================
-async function clickCheckboxDetachProof(page, selector, name, maxAttempts = 6) {
+async function clickCheckboxDetachProof(page, selectorOrCandidates, name, maxAttempts = 6) {
+    const candidates = Array.isArray(selectorOrCandidates) ? selectorOrCandidates : [selectorOrCandidates];
+
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
-            const cb = page.locator(selector).first();
-            await cb.waitFor({ state: 'attached', timeout: 15000 });
+            let cb = null;
+            let activeSelector = null;
+
+            for (const cand of candidates) {
+                const hit = await page.locator(cand).first()
+                    .waitFor({ state: 'attached', timeout: candidates.length > 1 ? 3000 : 15000 })
+                    .then(() => true).catch(() => false);
+                if (hit) {
+                    cb = page.locator(cand).first();
+                    activeSelector = cand;
+                    break;
+                }
+            }
+
+            if (!cb) {
+                console.log(`  ⚠️ [detach-proof] ${name} attempt ${attempt}/${maxAttempts} threw: None of the selectors matched`);
+                await page.waitForTimeout(1000);
+                continue;
+            }
 
             const before = await cb.getAttribute('aria-checked').catch(() => null);
             if (before === 'true') {
@@ -197,7 +217,7 @@ async function clickCheckboxDetachProof(page, selector, name, maxAttempts = 6) {
             await page.waitForTimeout(600);
 
             // Re-read from a FRESH locator — the clicked handle may be detached.
-            const after = await page.locator(selector).first()
+            const after = await page.locator(activeSelector).first()
                 .getAttribute('aria-checked').catch(() => null);
             if (after === 'true') {
                 console.log(`  ✅ [detach-proof] ${name} selected (attempt ${attempt}/${maxAttempts})`);
@@ -205,14 +225,11 @@ async function clickCheckboxDetachProof(page, selector, name, maxAttempts = 6) {
             }
 
             console.log(`  ⚠️ [detach-proof] ${name} still ${after} after attempt ${attempt}/${maxAttempts} — retrying`);
-        } catch (err) {
-            console.log(`  ⚠️ [detach-proof] ${name} attempt ${attempt}/${maxAttempts} threw: ${err.message} — re-locating`);
+        } catch (error) {
+            console.log(`  ⚠️ [detach-proof] ${name} attempt ${attempt}/${maxAttempts} threw: ${error.message} — re-locating`);
         }
-
-        await page.waitForTimeout(700);
+        await page.waitForTimeout(1000);
     }
-
-    console.log(`  ❌ [detach-proof] ${name} could not be selected after ${maxAttempts} attempts`);
     return false;
 }
 
@@ -233,12 +250,12 @@ async function applyBodyTypeFilter(page, bodyTypes) {
                 : null;
 
             const candidates = [
-                `button[role="checkbox"][aria-label*="${labelText}"]`,
                 ...(groupId ? [
                     `[data-testid="checkbox-FILTER.BODY_TYPE_GROUP.${groupId}"]`,
                     `button[role="checkbox"][id="FILTER.BODY_TYPE_GROUP.${groupId}"]`,
                     `[data-testid*="BODY_TYPE_GROUP.${groupId}"]`,
                 ] : []),
+                `button[role="checkbox"][aria-label*="${labelText}"]`,
                 `button[role="checkbox"][aria-label*="${labelText.split(' / ')[0]}"]`,
             ];
 
@@ -311,7 +328,7 @@ async function applyBodyTypeFilter(page, bodyTypes) {
                     throw new Error(`${groupName}: ${labelText} checkbox is not present in the panel (no known selector matched)`);
                 }
                 console.log(`  ⚠️ ${groupName}: ${labelText} primary click failed (${primaryError.message}) — engaging detach-proof fallback`);
-                const ok = await clickCheckboxDetachProof(page, selector, `${groupName}: ${labelText}`);
+                const ok = await clickCheckboxDetachProof(page, candidates, `${groupName}: ${labelText}`);
                 if (!ok) {
                     throw new Error(`${groupName}: ${labelText} could not be selected (primary + fallback both failed)`);
                 }
@@ -405,8 +422,7 @@ async function clickMakeCheckbox(page, make) {
     // Only runs after the normal path is already exhausted, so it can't affect
     // a good run.
     console.log(`  ⚠️ ${make}: all selectors failed — engaging detach-proof fallback`);
-    const idSelector = `button[role="checkbox"][id="FILTER.MAKE_MODEL.${normalizedMake}"]`;
-    if (await clickCheckboxDetachProof(page, idSelector, make)) {
+    if (await clickCheckboxDetachProof(page, selectors, make)) {
         return true;
     }
 
@@ -467,7 +483,7 @@ async function applyPriceFilter(page) {
         await ensureAccordionOpen(page, '#Price-accordion-trigger', '#Price-accordion-content', 'Price');
 
         // Find the MINIMUM slider specifically (not maximum)
-        const minSlider = page.locator('[role="slider"][aria-label="Minimum"]');
+        const minSlider = page.locator('#Price-accordion-content [role="slider"][aria-label="Minimum"]').first();
         await minSlider.waitFor({ state: 'visible', timeout: 90000 });
 
         // Click on the minimum slider to focus it
@@ -485,7 +501,20 @@ async function applyPriceFilter(page) {
             await page.waitForTimeout(50); // Small delay between presses
         }
 
-        console.log(`  ✅ Minimum price set to $35,000`);
+        // The 24 presses are a guess: keypresses get lost when the panel re-renders,
+        // and the step scale moves with the result set ($12k–$41k observed). Read the
+        // slider back and walk it to the target. Never leave it ABOVE the target —
+        // that would hide good cars; slightly below is harmless (n8n enforces $35k).
+        const landed = await correctMinPriceSlider(page, minSlider, 35000);
+        if (landed === null) {
+            console.log(`  ⚠️ Could not read the slider value — keeping the 24-press position`);
+        } else if (landed > 35000) {
+            console.log(`  ❌ Minimum price stuck at $${landed.toLocaleString()} (above $35,000) — retrying filters`);
+            return false;
+        } else {
+            console.log(`  ✅ Minimum price set to $${landed.toLocaleString()}`);
+        }
+
         await page.waitForTimeout(2000); // Wait for results to update
         return true;
 
@@ -493,6 +522,70 @@ async function applyPriceFilter(page) {
         console.log(`  ❌ Price filter failed: ${error.message}`);
         return false;
     }
+}
+
+// Dollar value of the price slider: aria-valuetext ("$35,000"), else aria-valuenow
+// when it is clearly dollars rather than a step index. null when unreadable.
+async function readSliderDollars(slider) {
+    const vals = await slider.evaluate((el) => ({
+        text: el.getAttribute('aria-valuetext') || '',
+        now: el.getAttribute('aria-valuenow') || '',
+    })).catch(() => null);
+    if (!vals) return null;
+    const fromText = parseInt(vals.text.replace(/[^\d]/g, ''), 10);
+    if (Number.isFinite(fromText) && fromText >= 1000) return fromText;
+    const fromNow = Number(vals.now);
+    if (Number.isFinite(fromNow) && fromNow >= 1000) return fromNow;
+    return null;
+}
+
+// Step the focused slider until it reads `target`, or the closest value just
+// below it when the scale has no exact stop. Returns the final dollar value.
+async function correctMinPriceSlider(page, slider, target) {
+    let value = await readSliderDollars(slider);
+    if (value === null) return null;
+    console.log(`  💵 Slider reads $${value.toLocaleString()} after 24 presses`);
+    if (value === target) return value;
+
+    for (let i = 0; i < 60 && value !== target; i++) {
+        const key = value < target ? 'ArrowRight' : 'ArrowLeft';
+        await slider.focus().catch(() => {}); // re-render can steal focus
+        await page.keyboard.press(key);
+        await page.waitForTimeout(150);
+
+        let next = await readSliderDollars(slider);
+        if (next === null) return value;
+        // Did not move — the press was lost (re-render) or we are at an end stop.
+        // Re-press a few times before concluding it is an end stop.
+        for (let retry = 0; retry < 3 && next === value; retry++) {
+            await page.waitForTimeout(300);
+            await slider.focus().catch(() => {});
+            await page.keyboard.press(key);
+            await page.waitForTimeout(150);
+            next = await readSliderDollars(slider);
+            if (next === null) return value;
+        }
+        if (next === value) break;
+        // Crossed the target going down: slightly below is the safe side, stop.
+        if (value > target && next < target) {
+            value = next;
+            break;
+        }
+        // Crossed the target going up: the scale has no exact stop, step back once.
+        if (value < target && next > target) {
+            await slider.focus().catch(() => {});
+            await page.keyboard.press('ArrowLeft');
+            await page.waitForTimeout(300);
+            value = (await readSliderDollars(slider)) ?? next;
+            break;
+        }
+        value = next;
+    }
+
+    if (value !== target) {
+        console.log(`  ⚠️ No exact $${target.toLocaleString()} stop — slider settled at $${value.toLocaleString()}`);
+    }
+    return value;
 }
 
 async function applyDealRatingFilter(page, dealRatings) {
@@ -520,6 +613,71 @@ async function applyDealRatingFilter(page, dealRatings) {
         console.log(`  ❌ Deal rating filter failed: ${error.message}`);
         return false;
     }
+}
+
+// Which sort is active? Newer SRP renders it as
+//   <span role="textbox" aria-readonly="true" aria-label="Best deals first">Sort by: Best deals first</span>
+// older one as the "Sort by:" combobox button. '' when neither is found.
+async function readSelectedSort(page) {
+    return await page.evaluate(() => {
+        const tb = Array.from(document.querySelectorAll('[role="textbox"][aria-readonly="true"]'))
+            .find((el) => /sort by/i.test(el.textContent || ''));
+        if (tb) return (tb.getAttribute('aria-label') || tb.textContent || '').trim();
+        const cb = document.querySelector('button[role="combobox"][aria-label="Sort by:"]');
+        return cb ? (cb.textContent || '').trim() : '';
+    }).catch(() => '');
+}
+
+// Open the sort dropdown and pick `optionText`, verifying it actually took.
+// Tries the NEW textbox control first; the ORIGINAL combobox is the fallback.
+// A click only counts once readSelectedSort() confirms it — never assumed.
+async function selectSortOption(page, optionText, isSelected) {
+    const current = await readSelectedSort(page);
+    if (isSelected(current)) {
+        console.log(`  ✅ Already sorted by "${current}"`);
+        return true;
+    }
+    console.log(`  ℹ️ Current sort: "${current || 'unknown'}"`);
+
+    const controls = [
+        { name: 'new textbox', selector: '[role="textbox"][aria-readonly="true"]:has-text("Sort by")', timeout: 15000 },
+        { name: 'original combobox', selector: 'button[role="combobox"][aria-label="Sort by:"]', timeout: 90000 },
+    ];
+    const optionSelector =
+        `div[role="option"]:has-text("${optionText}"), [role="option"]:has-text("${optionText}"), li:has-text("${optionText}")`;
+
+    for (const control of controls) {
+        try {
+            const sortControl = page.locator(control.selector).first();
+            await sortControl.waitFor({ state: 'visible', timeout: control.timeout });
+            await sortControl.click({ timeout: 90000 });
+            console.log(`  ✅ Opened sort dropdown (${control.name})`);
+            await page.waitForTimeout(1000);
+
+            await page.click(optionSelector, { timeout: 90000 });
+            await page.waitForTimeout(2000); // Wait for results to update
+
+            const selected = await readSelectedSort(page);
+            if (isSelected(selected)) {
+                console.log(`  ✅ Selected "${selected}" (verified)`);
+                return true;
+            }
+            console.log(`  ⚠️ Clicked "${optionText}" via ${control.name} but sort shows "${selected}"`);
+        } catch (error) {
+            console.log(`  ⚠️ Sort via ${control.name} failed: ${error.message}`);
+        }
+        await page.keyboard.press('Escape').catch(() => {});
+    }
+    return false;
+}
+
+async function applySortByBestDeals(page) {
+    console.log(`🏆 Setting sort order to: Best deals first`);
+    // CarGurus now opens on "Best matches" (random mix) — never accept that.
+    // "Best deal" substring hits "Best deals first", never "Best matches".
+    const ok = await selectSortOption(page, 'Best deal', (s) => /best deal/i.test(s));
+    if (!ok) console.log(`  ❌ Sort by best deals failed`);
+    return ok;
 }
 
 // ============================================================
@@ -677,7 +835,7 @@ async function expandFilterSections(page) {
     // indices we are iterating over.
     let opened = 0;
     for (let pass = 1; pass <= 3; pass++) {
-        const triggers = panel.locator('button[aria-expanded="false"], [role="button"][aria-expanded="false"]');
+        const triggers = panel.locator('button[aria-expanded="false"]:not([role="checkbox"]):not([role="switch"]):not([type="checkbox"]), [role="button"][aria-expanded="false"]:not([role="checkbox"]):not([role="switch"]):not([type="checkbox"])');
         const count = await triggers.count().catch(() => 0);
         if (count === 0) break;
 
@@ -1095,7 +1253,20 @@ await Actor.main(async () => {
                         console.log(`  ✅ Clicked Next button (${i + 1}/${clicksNeeded})`);
 
                         // Wait for new page to load
-                        await page.waitForTimeout(4000);
+                        const expectedAfterClick = currentPageNumber + i + 1;
+                        let reached = false;
+                        for (let w = 0; w < 20; w++) { // up to 20s wait
+                            await page.waitForTimeout(1000);
+                            const p = await readCurrentPageFromDom(page);
+                            if (p === expectedAfterClick) {
+                                reached = true;
+                                break;
+                            }
+                        }
+                        if (!reached) {
+                            console.log(`  ⚠️ Pager did not update to ${expectedAfterClick} after click. Page loading may be slow or reached end of results.`);
+                            await page.waitForTimeout(2000); // Give it one more small wait
+                        }
                     } catch (error) {
                         console.log(`  ⚠️ Next button click failed: ${error.message}`);
 
@@ -1258,30 +1429,96 @@ await Actor.main(async () => {
         for (let listingIndex = 0; listingIndex < listingsToProcess; listingIndex++) {
             console.log(`\n🔍 Processing listing ${listingIndex + 1}/${listingsToProcess}...`);
 
-            let listingPage = null;
             try {
-                // Get listing URL from main search tab (which stays open the whole time)
-                const listingHref = await page.evaluate(({ index, sel }) => {
+                // Extract directly from the SRP list item without opening a new tab
+                const srpData = await page.evaluate(({ index, sel }) => {
                     const links = document.querySelectorAll(sel);
-                    return links[index] ? links[index].href : null;
+                    const link = links[index];
+                    if (!link) return null;
+                    
+                    const element = link.closest('[data-testid="srp-listing-tile"]') || link.closest('div[class*="blade"]') || link.parentElement.parentElement;
+                    const data = {};
+                    
+                    const dl = element.querySelector('dl');
+                    if (dl) {
+                        const dts = dl.querySelectorAll('dt');
+                        const dds = dl.querySelectorAll('dd');
+                        for (let i = 0; i < dts.length; i++) {
+                            const key = dts[i].textContent.trim().replace(':', '').toLowerCase();
+                            const value = dds[i] ? dds[i].textContent.trim() : null;
+                            if (key === 'vin') data.vin = value;
+                            if (key === 'year') data.year = value;
+                            if (key === 'make') data.make = value;
+                            if (key === 'model') data.model = value;
+                            if (key === 'body type') data.bodyType = value;
+                            if (key === 'fuel type') data.fuelType = value;
+                            if (key === 'mileage') data.mileage = value;
+                            if (key === 'doors') data.doors = value;
+                            if (key === 'drivetrain') data.drivetrain = value;
+                            if (key === 'engine') data.engine = value;
+                            if (key === 'exterior colour' || key === 'exterior color') data.exteriorColor = value;
+                            if (key === 'interior colour' || key === 'interior color') data.interiorColor = value;
+                            if (key === 'transmission') data.transmission = value;
+                        }
+                    }
+
+                    const titleEl = element.querySelector('[data-testid="srp-listing-blade-title"]');
+                    if (titleEl) data.title = titleEl.textContent.trim();
+
+                    const priceEl = element.querySelector('[data-testid="srp-tile-price"], [data-cg-ft="srp-listing-blade-price"]');
+                    if (priceEl) {
+                        data.priceString = priceEl.textContent.trim();
+                        data.price = parseInt(data.priceString.replace(/[$,]/g, ''));
+                    }
+
+                    const trimEl = element.querySelector('[data-cg-ft="vehicle"]');
+                    if (trimEl) data.trim = trimEl.textContent.trim();
+
+                    const locationEl = element.querySelector('[data-testid="LocationSection-firstLine"] span, [data-testid="srp-tile-location-section"] span');
+                    if (locationEl) data.dealerCity = locationEl.textContent.trim();
+
+                    const sponsoredEl = element.querySelector('[data-testid="sponsored-text"] em');
+                    if (sponsoredEl) {
+                        data.dealerName = sponsoredEl.textContent.trim();
+                    } else {
+                        const logoImg = element.querySelector('[class*="dealerLogo"]');
+                        if (logoImg && logoImg.alt) {
+                            data.dealerName = logoImg.alt.trim();
+                        }
+                    }
+
+                    const dealRatingEl = element.querySelector('[data-testid="srp-tile-deal-rating"] section span:not(:empty)');
+                    if (dealRatingEl) data.dealRating = dealRatingEl.textContent.trim();
+
+                    data.url = link.href;
+                    
+                    const mileageEl = element.querySelector('[data-testid="srp-tile-mileage"]');
+                    if (mileageEl && !data.mileage) data.mileage = mileageEl.textContent.trim();
+                    
+                    data.source = 'srp_dom';
+
+                    return data;
                 }, { index: listingIndex, sel: listingSelector });
 
-                if (!listingHref) {
+                if (!srpData) {
                     console.log(`  ⚠️ Listing ${listingIndex + 1} not found in DOM - skipping`);
                     continue;
                 }
 
-                // Open listing in a new tab — search results tab stays untouched
-                listingPage = await context.newPage();
-                await listingPage.goto(listingHref, { waitUntil: 'domcontentloaded', timeout: 90000 });
-                await listingPage.waitForSelector('h1[data-cg-ft="vdp-listing-title"]', { timeout: 15000 });
-                console.log(`  ✅ Detail page loaded`);
+                let carData = srpData;
+                let listingPage = null;
 
-                // Small delay to let detail view fully render
-                await listingPage.waitForTimeout(2000);
+                // Fallback to detail page only if VIN is missing from SRP
+                if (!carData.vin) {
+                    console.log(`  ⚠️ VIN missing from SRP, falling back to Detail Page...`);
+                    listingPage = await context.newPage();
+                    await listingPage.goto(carData.url, { waitUntil: 'domcontentloaded', timeout: 90000 });
+                    
+                    // Don't wait strictly for the h1 selector since it might be missing
+                    await listingPage.waitForTimeout(3000); 
+                    console.log(`  ✅ Detail page loaded`);
 
-                // Extract data from the listing tab
-                const carData = await listingPage.evaluate(() => {
+                    const vdpData = await listingPage.evaluate(() => {
                     const preflight = window.__PREFLIGHT__ || {};
                     const listing = preflight.listing || {};
 
@@ -1365,10 +1602,14 @@ await Actor.main(async () => {
                     };
                 });
 
-                // Close the listing tab — back to search results automatically
                 await listingPage.close();
                 listingPage = null;
                 console.log(`  ✅ Listing tab closed`);
+                
+                carData = { ...srpData, ...vdpData, source: 'vdp_dom' };
+                } else {
+                    console.log(`  ✅ Extracted fully from SRP (no detail page needed)`);
+                }
 
                 // Add page metadata
                 carData.pageNumber = pageToScrape;
@@ -1386,9 +1627,10 @@ await Actor.main(async () => {
 
                 // Save car data
                 if (carData.vin || carData.title) {
-                    const sourceScraper = pageToScrape >= 1 && pageToScrape <= 6
+                    const baseScraper = pageToScrape >= 1 && pageToScrape <= 6
                         ? 'Best 3-pager'
                         : 'Best';
+                    const sourceScraper = `${baseScraper} - Page ${pageToScrape}`;
 
                     const dataToSave = {
                         type: 'car_listing',
